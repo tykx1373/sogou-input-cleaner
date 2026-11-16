@@ -103,6 +103,38 @@ function Set-DenyAcl($Path, $Rights, $Inheritance) {
     $acl.AddAccessRule($rule)
     Set-Acl -Path $Path -AclObject $acl
 }
+# strip leftover deny rules so a re-run can actually delete things again
+function Clear-DenyAcl($Path) {
+    if (-not (Test-Path $Path)) { return 0 }
+    try {
+        $acl = Get-Acl $Path
+        $n = 0
+        foreach ($r in @($acl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and -not $_.IsInherited })) {
+            [void]$acl.RemoveAccessRule($r); $n++
+        }
+        if ($n -gt 0) { Set-Acl -Path $Path -AclObject $acl }
+        return $n
+    } catch { L "  clear acl failed: $Path -> $($_.Exception.Message)"; return 0 }
+}
+
+# delete as much as possible: files first, then empty dirs, then the root.
+# returns the number of files that could not be removed.
+function Remove-TreeBestEffort($Path) {
+    foreach ($f in @(Get-ChildItem $Path -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop } catch { }
+    }
+    $dirs = @(Get-ChildItem $Path -Recurse -Directory -Force -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)
+    foreach ($d in $dirs) {
+        try {
+            if (-not @(Get-ChildItem $d.FullName -Force -ErrorAction SilentlyContinue)) {
+                Remove-Item -LiteralPath $d.FullName -Force -Recurse -ErrorAction Stop
+            }
+        } catch { }
+    }
+    try { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop } catch { }
+    if (-not (Test-Path $Path)) { return 0 }
+    return @(Get-ChildItem $Path -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+}
 
 $dirs     = @('game_center','biz_pdf','biz_center','isgpet','SogouFlash','systembeautify','PicFace','IChat','HandInput','AppBox')
 $files    = @('SogouComMgr.exe')
@@ -114,6 +146,13 @@ function Say-Item($i, $total, $label) { Say ("  [{0}/{1}] {2}" -f $i, $total, $l
 # ---------- 1. backup ----------
 L '--- BACKUP ---'
 Say '  >> 步骤 1/3：备份（请勿关闭窗口）' 'Yellow'
+# A previous run leaves a "deny delete" ACE behind; clear it first or nothing can be removed.
+$clearedComp = Clear-DenyAcl $Comp
+foreach ($u in $updaters) { [void](Clear-DenyAcl (Join-Path $Ver $u)) }
+if ($clearedComp -gt 0) {
+    Say "  （已清除上次运行留下的 $clearedComp 条权限限制）" 'DarkGray'
+    L "  cleared $clearedComp leftover deny rule(s) on Components"
+}
 $backupOk = 0; $backupFail = 0
 $bakDirs  = @($dirs  | Where-Object { Test-Path (Join-Path $Comp $_) })
 $bakFiles = @($files | Where-Object { Test-Path (Join-Path $Comp $_) })
@@ -150,13 +189,16 @@ if (-not $AllowUpdate) {
 L '--- DELETE ---'
 Say ''
 Say '  >> 步骤 2/3：删除捆绑组件' 'Yellow'
-$delOk = 0; $delFail = 0; $delSkip = 0
+$delOk = 0; $delFail = 0; $delSkip = 0; $delPartial = 0
 $delTargets = @()
 foreach ($d in $dirs)  { if (Test-Path (Join-Path $Comp $d)) { $delTargets += [pscustomobject]@{ Name = $d; IsDir = $true } } }
 foreach ($f in $files) { if (Test-Path (Join-Path $Comp $f)) { $delTargets += [pscustomobject]@{ Name = $f; IsDir = $false } } }
+
 $delTotal = $delTargets.Count
 $di = 0
 if ($delTotal -eq 0) { Say '  （捆绑组件已不存在，无需删除）' 'DarkGray' }
+if ($delTotal -gt 0) { Kill-SogouProcs; Start-Sleep -Milliseconds 800 }
+
 foreach ($t in $delTargets) {
     $di++
     $src = Join-Path $Comp $t.Name
@@ -167,14 +209,36 @@ foreach ($t in $delTargets) {
         continue
     }
     Say-Item $di $delTotal "删除 $($t.Name)"
-    try { Remove-Item $src -Recurse -Force -ErrorAction Stop; $delOk++; L "  deleted: $($t.Name)" }
-    catch {
-        L "  first try failed: $($t.Name) -> retry after killing procs"
+
+    $err = $null
+    try { Remove-Item $src -Recurse -Force -ErrorAction Stop } catch { $err = $_.Exception.Message }
+
+    if (Test-Path $src) {
+        L "  first try failed: $($t.Name) -> $err"
         Kill-SogouProcs
-        Start-Sleep -Seconds 2
-        try { Remove-Item $src -Recurse -Force -ErrorAction Stop; $delOk++; L "  deleted (retry): $($t.Name)" }
-        catch { $delFail++; L "  DELETE FAILED: $($t.Name) -> $($_.Exception.Message)"; Say '         删除失败（文件被占用），重启后再跑一次即可' 'Red' }
+        Start-Sleep -Milliseconds 1200
+        try { Remove-Item $src -Recurse -Force -ErrorAction Stop } catch { $err = $_.Exception.Message }
     }
+
+    if (-not (Test-Path $src)) { $delOk++; L "  deleted: $($t.Name)"; continue }
+
+    # A locked file blocks the recursive delete AND blocks renaming the folder
+    # (NTFS refuses to rename a directory holding an unshared open handle).
+    # So: delete everything that is deletable, leave only the locked leftovers.
+    L "  falling back to best-effort removal: $($t.Name)"
+    Say '         有文件被占用，改为逐个清理可删除的部分...' 'Yellow'
+    $leftN = Remove-TreeBestEffort $src
+
+    if (-not (Test-Path $src)) {
+        $delOk++
+        L "  deleted (best-effort): $($t.Name)"
+        continue
+    }
+
+    $leftMB = Get-DirSizeMB $src
+    $delPartial++
+    L "  PARTIAL: $($t.Name) left $leftN file(s) / $leftMB MB | reason: $err"
+    Say ("         仍被占用：剩 $leftN 个文件 / $leftMB MB，重启后再跑一次即可彻底清掉") 'Yellow'
 }
 
 # ---------- 3. deny execute on updaters/installer ----------
@@ -264,19 +328,26 @@ foreach ($x in (Get-SogouProcs)) { L "  $($x.Name)" }
 
 # ---------- 7. summary ----------
 $allOk = ($delFail -eq 0) -and ($backupFail -eq 0) -and $protectOk -and $writeBlocked -and $coreOk -and ($AllowUpdate -or ($execBlockOk -eq $true))
-if ($allOk) { $verdict = '全部完成，无异常'; $vc = 'Green' } else { $verdict = '部分项未完成，请看上面的红字'; $vc = 'Yellow' }
+if ($allOk -and $delPartial -eq 0) { $verdict = '全部完成，无异常'; $vc = 'Green' }
+elseif ($allOk) { $verdict = "已完成（$delPartial 项有占用残留，重启后重跑一次即可清干净）"; $vc = 'Yellow' }
+else { $verdict = '部分项未完成，请看上面的红字'; $vc = 'Yellow' }
+
+$delLine = "  删除捆绑组件   : {0} 项已删除 / {1} 项有残留 / {2} 项失败" -f $delOk, $delPartial, $delFail
+if ($delSkip -gt 0) { $delLine += " / $delSkip 项跳过" }
 
 $installState = if ($protectOk -and $writeBlocked) { '已锁定（捆绑组件装不进来）' } elseif ($protectOk) { '已设置，但校验未通过' } else { '锁定失败' }
 $updateState  = if ($AllowUpdate) { '已保留（可正常自动升级）' } elseif ($execBlockOk -eq $true -and $execBlocked) { '已阻断（不再自动更新）' } elseif ($execBlockOk -eq $true) { '已阻断（未实测）' } else { '阻断失败' }
 $coreState    = if ($coreOk) { '完好，打字不受影响' } else { '缺失：' + ($coreMissing -join ', ') }
-$hint         = if ($AllowUpdate) { '搜狗整包升级后请重跑一次本脚本' } else { '想恢复自动更新：运行 3-restore.bat' }
+$hint         = if ($delPartial -gt 0) { '有项因文件被占用只清了一部分，重启电脑后重跑一次即可清干净' }
+                elseif ($AllowUpdate) { '搜狗整包升级后请重跑一次本脚本' }
+                else { '想恢复自动更新：运行 3-restore.bat' }
 
 $lines = @(
     '',
     '==========================================================',
     '  处理结果',
     '==========================================================',
-    ("  删除捆绑组件   : {0} 项成功 / {1} 项失败 / {2} 项跳过" -f $delOk, $delFail, $delSkip),
+    $delLine,
     ("  释放空间       : {0} MB" -f $freed),
     ("  备份位置       : {0}" -f $(if ($backupOk -gt 0) { 'backup\ 文件夹（与本脚本同目录）' } else { '本次无可备份项' })),
     ("  安装通道       : {0}" -f $installState),
