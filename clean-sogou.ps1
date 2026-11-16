@@ -5,7 +5,8 @@ param(
     [switch]$AllowUpdate,
     [string]$Root = 'C:\Program Files (x86)\SogouInput',
     [switch]$SkipAdminCheck,
-    [switch]$NoPause
+    [switch]$NoPause,
+    [switch]$NoRebootQueue
 )
 
 $ErrorActionPreference = 'Continue'
@@ -136,6 +137,45 @@ function Remove-TreeBestEffort($Path) {
     return @(Get-ChildItem $Path -Recurse -File -Force -ErrorAction SilentlyContinue).Count
 }
 
+# which processes have a Components DLL loaded into them (the IME injects these
+# into every GUI process, which is exactly why the files stay locked)
+function Get-ComponentOwnerMap {
+    $map = @{}
+    foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
+        try {
+            foreach ($m in $p.Modules) {
+                if ($m.FileName -like '*\SogouInput\Components\*') {
+                    if (-not $map.ContainsKey($m.FileName)) { $map[$m.FileName] = New-Object System.Collections.ArrayList }
+                    if (-not $map[$m.FileName].Contains($p.ProcessName)) { [void]$map[$m.FileName].Add($p.ProcessName) }
+                }
+            }
+        } catch { }
+    }
+    return $map
+}
+function Get-OwnersFor($Map, $Files) {
+    $set = New-Object System.Collections.ArrayList
+    foreach ($f in $Files) {
+        if ($Map.ContainsKey($f)) { foreach ($n in $Map[$f]) { if (-not $set.Contains($n)) { [void]$set.Add($n) } } }
+    }
+    return @($set)
+}
+
+# Components protection: block creating new files (that is what stops bundled components
+# from being installed) without blocking deletion of files inside it. If we denied Delete
+# with inheritance, our own re-runs *and* the boot-time cleanup queue would be blocked too,
+# because a deny ACE for Everyone also applies to SYSTEM.
+function Set-ComponentsProtection($Path) {
+    $acl = Get-Acl $Path
+    foreach ($r in @($acl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IdentityReference -eq 'Everyone' -and -not $_.IsInherited })) {
+        [void]$acl.RemoveAccessRule($r)
+    }
+    # 1) no new files/folders anywhere under Components
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('Everyone','Write','ContainerInherit, ObjectInherit','None','Deny')))
+    # 2) the folder itself cannot be removed, so it cannot be recreated with a clean ACL
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('Everyone','Delete','None','None','Deny')))
+    Set-Acl -Path $Path -AclObject $acl
+}
 $dirs     = @('game_center','biz_pdf','biz_center','isgpet','SogouFlash','systembeautify','PicFace','IChat','HandInput','AppBox')
 $files    = @('SogouComMgr.exe')
 $updaters = @('PinyinUp.exe','Install64.exe')
@@ -157,19 +197,24 @@ $backupOk = 0; $backupFail = 0
 $bakDirs  = @($dirs  | Where-Object { Test-Path (Join-Path $Comp $_) })
 $bakFiles = @($files | Where-Object { Test-Path (Join-Path $Comp $_) })
 $bakTotal = $bakDirs.Count + $bakFiles.Count
-$bi = 0
 if ($bakTotal -eq 0) { Say '  （没有需要备份的项，可能已经清理过）' 'DarkGray' }
-foreach ($d in $bakDirs) {
+function Copy-IntoBackup($Src, $Dst) {
+    # Copy contents into an existing folder. Copy-Item -Recurse would instead create
+    # $Dst\$SrcName on every re-run, so backups nested themselves and doubled in size.
+    if (-not (Test-Path $Dst)) { New-Item -ItemType Directory -Path $Dst -Force | Out-Null }
+    Copy-Item -Path (Join-Path $Src '*') -Destination $Dst -Recurse -Force -ErrorAction Stop
+}
+for ($i = 0; $i -lt $bakDirs.Count; $i++) {
+    $d = $bakDirs[$i]
     $src = Join-Path $Comp $d
-    $bi++
-    Say-Item $bi $bakTotal "备份 $d"
-    try { Copy-Item $src (Join-Path $Backup $d) -Recurse -Force -ErrorAction Stop; $backupOk++; L "  backed up dir: $d" }
+    Say-Item ($i + 1) $bakTotal "备份 $d"
+    try { Copy-IntoBackup $src (Join-Path $Backup $d); $backupOk++; L "  backed up dir: $d" }
     catch { $backupFail++; L "  BACKUP FAILED dir: $d -> $($_.Exception.Message)"; Say '         备份失败，该项将被跳过（不会删除）' 'Red' }
 }
-foreach ($f in $bakFiles) {
+for ($j = 0; $j -lt $bakFiles.Count; $j++) {
+    $f = $bakFiles[$j]
     $src = Join-Path $Comp $f
-    $bi++
-    Say-Item $bi $bakTotal "备份 $f"
+    Say-Item ($bakDirs.Count + $j + 1) $bakTotal "备份 $f"
     try { Copy-Item $src (Join-Path $Backup $f) -Force -ErrorAction Stop; $backupOk++; L "  backed up file: $f" }
     catch { $backupFail++; L "  BACKUP FAILED file: $f -> $($_.Exception.Message)" }
 }
@@ -190,6 +235,8 @@ L '--- DELETE ---'
 Say ''
 Say '  >> 步骤 2/3：删除捆绑组件' 'Yellow'
 $delOk = 0; $delFail = 0; $delSkip = 0; $delPartial = 0
+$leftoverFiles = @()
+$ownerMap = $null
 $delTargets = @()
 foreach ($d in $dirs)  { if (Test-Path (Join-Path $Comp $d)) { $delTargets += [pscustomobject]@{ Name = $d; IsDir = $true } } }
 foreach ($f in $files) { if (Test-Path (Join-Path $Comp $f)) { $delTargets += [pscustomobject]@{ Name = $f; IsDir = $false } } }
@@ -237,10 +284,56 @@ foreach ($t in $delTargets) {
 
     $leftMB = Get-DirSizeMB $src
     $delPartial++
+    $rest = @(Get-ChildItem $src -Recurse -File -Force -ErrorAction SilentlyContinue)
+    foreach ($rf in $rest) { $leftoverFiles += $rf.FullName }
+    if ($null -eq $ownerMap) { $ownerMap = Get-ComponentOwnerMap }
+    $owners = Get-OwnersFor $ownerMap @($rest | Select-Object -ExpandProperty FullName)
     L "  PARTIAL: $($t.Name) left $leftN file(s) / $leftMB MB | reason: $err"
-    Say ("         仍被占用：剩 $leftN 个文件 / $leftMB MB，重启后再跑一次即可彻底清掉") 'Yellow'
+    L ("    held by: {0}" -f $(if ($owners.Count) { $owners -join ', ' } else { 'unknown (loaded in a process this session cannot inspect)' }))
+    Say ("         仍被占用：剩 $leftN 个文件 / $leftMB MB") 'Yellow'
+    if ($owners.Count -gt 0) {
+        $show = ($owners | Select-Object -First 5) -join ', '
+        if ($owners.Count -gt 5) { $show += " 等共 $($owners.Count) 个进程" }
+        Say ("         占用进程：$show") 'DarkGray'
+    }
 }
 
+# ---------- 2b. queue locked leftovers for deletion at next boot ----------
+# These DLLs are loaded into every GUI process by the IME itself, so they can never
+# be deleted while Windows is running. SMSS removes them before anything is loaded.
+$rebootQueued = 0
+if (($leftoverFiles.Count -gt 0) -and (-not $NoRebootQueue)) {
+    L '--- QUEUE FOR DELETION AT NEXT BOOT ---'
+    Say ''
+    Say "  >> 把 $($leftoverFiles.Count) 个被占用的文件排入「重启后自动删除」队列" 'Yellow'
+    try {
+        $smKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+        $existing = @((Get-ItemProperty -Path $smKey -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations)
+        # Entries are (source, destination) pairs and a DELETE uses an EMPTY destination.
+        # Empty strings must be preserved, otherwise every following pair shifts and
+        # we would corrupt pending operations queued by other installers.
+        $list = New-Object System.Collections.Generic.List[string]
+        if ($existing.Count -ge 1 -and $null -ne $existing[0]) {
+            foreach ($e in $existing) { $list.Add([string]$e) }
+        }
+        if (($list.Count % 2) -ne 0) { $list.Add(''); L '  WARN: existing pending-rename list had odd length, padded one empty entry' }
+        $added = 0
+        foreach ($f in $leftoverFiles) {
+            $srcTag = '\??\' + $f
+            if (-not $list.Contains($srcTag)) { $list.Add($srcTag); $list.Add(''); $added++ }
+        }
+        if ($added -gt 0) {
+            Set-ItemProperty -Path $smKey -Name PendingFileRenameOperations -Value ([string[]]$list.ToArray()) -Type MultiString
+        }
+        $rebootQueued = $added
+        L "  queued $added file(s) for deletion at next boot"
+        Say "     已排入 $added 个文件：重启时系统会在加载任何程序之前删掉它们" 'Green'
+    } catch {
+        $rebootQueued = 0
+        L "  QUEUE FAILED -> $($_.Exception.Message)"
+        Say ("     排入失败：$($_.Exception.Message)") 'Red'
+    }
+}
 # ---------- 3. deny execute on updaters/installer ----------
 $execBlockOk = $null
 Say ''
@@ -278,7 +371,7 @@ if ($AllowUpdate) {
 L '--- PROTECT Components (deny write) ---'
 Say '      · 锁定 Components 目录（拒绝写入）' 'White'
 $protectOk = $false
-try { Set-DenyAcl $Comp 'Write, Delete, DeleteSubdirectoriesAndFiles' $true; $protectOk = $true; L '  deny-write applied (inherited) - survives version upgrades' }
+try { Set-ComponentsProtection $Comp; $protectOk = $true; L '  protection applied (no-write inheritable + folder-delete denied) - survives version upgrades' }
 catch { L "  PROTECT FAILED -> $($_.Exception.Message)"; Say '         锁定失败（可能被杀毒软件拦截）' 'Red' }
 
 # ---------- 5. restart cloud input if killed ----------
@@ -329,6 +422,7 @@ foreach ($x in (Get-SogouProcs)) { L "  $($x.Name)" }
 # ---------- 7. summary ----------
 $allOk = ($delFail -eq 0) -and ($backupFail -eq 0) -and $protectOk -and $writeBlocked -and $coreOk -and ($AllowUpdate -or ($execBlockOk -eq $true))
 if ($allOk -and $delPartial -eq 0) { $verdict = '全部完成，无异常'; $vc = 'Green' }
+elseif ($allOk -and $rebootQueued -gt 0) { $verdict = "已完成（$rebootQueued 个被占用的文件已排入队列，重启后自动删除）"; $vc = 'Green' }
 elseif ($allOk) { $verdict = "已完成（$delPartial 项有占用残留，重启后重跑一次即可清干净）"; $vc = 'Yellow' }
 else { $verdict = '部分项未完成，请看上面的红字'; $vc = 'Yellow' }
 
@@ -338,9 +432,12 @@ if ($delSkip -gt 0) { $delLine += " / $delSkip 项跳过" }
 $installState = if ($protectOk -and $writeBlocked) { '已锁定（捆绑组件装不进来）' } elseif ($protectOk) { '已设置，但校验未通过' } else { '锁定失败' }
 $updateState  = if ($AllowUpdate) { '已保留（可正常自动升级）' } elseif ($execBlockOk -eq $true -and $execBlocked) { '已阻断（不再自动更新）' } elseif ($execBlockOk -eq $true) { '已阻断（未实测）' } else { '阻断失败' }
 $coreState    = if ($coreOk) { '完好，打字不受影响' } else { '缺失：' + ($coreMissing -join ', ') }
-$hint         = if ($delPartial -gt 0) { '有项因文件被占用只清了一部分，重启电脑后重跑一次即可清干净' }
+$hint         = if ($rebootQueued -gt 0) { '不用再手动跑：重启电脑后系统会自动删掉剩余文件' }
+                elseif ($delPartial -gt 0) { '有项因文件被占用只清了一部分，重启电脑后重跑一次即可清干净' }
                 elseif ($AllowUpdate) { '搜狗整包升级后请重跑一次本脚本' }
                 else { '想恢复自动更新：运行 3-restore.bat' }
+
+$rebootLine = if ($rebootQueued -gt 0) { "  重启后自动清理 : {0} 个文件已排入队列" -f $rebootQueued } else { $null }
 
 $lines = @(
     '',
@@ -348,6 +445,7 @@ $lines = @(
     '  处理结果',
     '==========================================================',
     $delLine,
+    $rebootLine,
     ("  释放空间       : {0} MB" -f $freed),
     ("  备份位置       : {0}" -f $(if ($backupOk -gt 0) { 'backup\ 文件夹（与本脚本同目录）' } else { '本次无可备份项' })),
     ("  安装通道       : {0}" -f $installState),
@@ -358,10 +456,12 @@ $lines = @(
     ("  详细日志       : log.txt（与本脚本同目录）")
 )
 
+$lines = @($lines | Where-Object { $null -ne $_ })
+
 foreach ($ln in $lines) {
     if ($ln -match '^=+$' -or $ln -match '处理结果') { Say $ln 'Cyan' }
     elseif ($ln -match '失败|缺失') { Say $ln 'Red' }
-    elseif ($ln -match '已锁定|完好|已保留|已阻断') { Say $ln 'Green' }
+    elseif ($ln -match '已锁定|完好|已保留|已阻断|已排入队列') { Say $ln 'Green' }
     else { Say $ln 'Gray' }
 }
 Say ''

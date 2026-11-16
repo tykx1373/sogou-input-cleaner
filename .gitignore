@@ -1,12 +1,13 @@
-# do not commit runtime artifacts
 backup/
 log.txt
 restore-log.txt
+result.txt
 
-# keep the repo script-only: never commit Sogou binaries or personal paths
+# never commit Sogou binaries or run artifacts
 *.exe
 *.dll
 *.bin
+*.log
 
 # editor / OS noise
 .vscode/
