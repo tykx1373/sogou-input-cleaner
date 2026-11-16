@@ -17,7 +17,7 @@ function Say($m, $c = 'Gray') { Write-Host $m -ForegroundColor $c }
 
 Say ''
 Say '==========================================================' 'Cyan'
-Say '  搜狗输入法 · 还原（撤销清理）' 'Cyan'
+Say '  Windows 输入法 · 还原（撤销清理）' 'Cyan'
 Say '==========================================================' 'Cyan'
 Say ''
 
