@@ -1,0 +1,15 @@
+# do not commit runtime artifacts
+backup/
+log.txt
+restore-log.txt
+
+# keep the repo script-only: never commit Sogou binaries or personal paths
+*.exe
+*.dll
+*.bin
+
+# editor / OS noise
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

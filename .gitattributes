@@ -1,0 +1,7 @@
+# Batch files must keep CRLF or cmd.exe can mis-parse labels/goto
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+*.psm1  text eol=crlf
+*.md    text eol=lf
+*.txt   text eol=lf
