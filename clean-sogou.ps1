@@ -1,25 +1,47 @@
-# Sogou Input bundled-software remover (reversible, idempotent, re-runnable after upgrade)
+﻿# Sogou Input bundled-software remover (reversible, idempotent, re-runnable after upgrade)
 #   Default        : remove bundles + protect Components + block updater/installer execution
 #   -AllowUpdate   : remove bundles + protect Components only (auto-update keeps working)
 param(
     [switch]$AllowUpdate,
     [string]$Root = 'C:\Program Files (x86)\SogouInput',
-    [switch]$SkipAdminCheck
+    [switch]$SkipAdminCheck,
+    [switch]$NoPause
 )
 
 $ErrorActionPreference = 'Continue'
 $Base   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Log    = Join-Path $Base 'log.txt'
+$Result = Join-Path $Base 'result.txt'
 $Backup = Join-Path $Base 'backup'
 $Comp   = Join-Path $Root 'Components'
 
 if (Test-Path $Log) { Remove-Item $Log -Force }
+if (Test-Path $Result) { Remove-Item $Result -Force }
 function L($m) { $m | Add-Content -Path $Log -Encoding UTF8 }
+function Say($m, $c = 'Gray') { Write-Host $m -ForegroundColor $c }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 L "ADMIN=$isAdmin"
-if (-not $isAdmin -and -not $SkipAdminCheck) { L 'FATAL: not elevated'; exit 1 }
-if (-not (Test-Path $Comp)) { L 'FATAL: Components not found'; exit 1 }
+
+Say ''
+Say '==========================================================' 'Cyan'
+Say '  搜狗输入法 · 捆绑组件清理' 'Cyan'
+Say '==========================================================' 'Cyan'
+Say ''
+
+if (-not $isAdmin -and -not $SkipAdminCheck) {
+    L 'FATAL: not elevated'
+    Say '  [失败] 需要管理员权限。请右键批处理文件，选择“以管理员身份运行”。' 'Red'
+    if (-not $NoPause) { Say ''; Say '  按回车键关闭...' 'DarkGray'; [void](Read-Host) }
+    exit 1
+}
+if (-not (Test-Path $Comp)) {
+    L 'FATAL: Components not found'
+    Say "  [失败] 未找到目录：$Comp" 'Red'
+    Say '  如果搜狗输入法装在别的位置，请用 -Root 参数指定。' 'Yellow'
+    if (-not $NoPause) { Say ''; Say '  按回车键关闭...' 'DarkGray'; [void](Read-Host) }
+    exit 1
+}
 
 # ---------- 0. locate current version dir (survives upgrades) ----------
 $VerDir = Get-ChildItem $Root -Directory -ErrorAction SilentlyContinue |
@@ -31,14 +53,28 @@ if (-not $VerDir) {
               Where-Object { Test-Path (Join-Path $_.FullName 'SogouCloud.exe') } |
               Select-Object -First 1
 }
-if (-not $VerDir) { L 'FATAL: version dir not found'; exit 1 }
+if (-not $VerDir) {
+    L 'FATAL: version dir not found'
+    Say '  [失败] 无法识别版本目录，已中止，未做任何修改。' 'Red'
+    if (-not $NoPause) { Say ''; Say '  按回车键关闭...' 'DarkGray'; [void](Read-Host) }
+    exit 1
+}
 $Ver = $VerDir.FullName
 
 L "START $(Get-Date -Format s)"
 L "MODE=$(if ($AllowUpdate) { 'AllowUpdate (keep auto-update)' } else { 'Full (block updater)' })"
 L "VERSION DIR=$Ver"
+Say "  版本目录 : $($VerDir.Name)" 'DarkGray'
+Say "  运行模式 : $(if ($AllowUpdate) { '保留升级（推荐）' } else { '彻底断更' })" 'DarkGray'
+Say ''
+
 New-Item -ItemType Directory -Path $Backup -Force | Out-Null
 
+function Get-DirSizeMB($p) {
+    $s = (Get-ChildItem $p -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+    if (-not $s) { return 0 }
+    return [math]::Round($s / 1MB, 1)
+}
 function Get-SogouProcs {
     $out = @()
     foreach ($x in (Get-Process -ErrorAction SilentlyContinue)) {
@@ -68,25 +104,36 @@ function Set-DenyAcl($Path, $Rights, $Inheritance) {
     Set-Acl -Path $Path -AclObject $acl
 }
 
+$dirs     = @('game_center','biz_pdf','biz_center','isgpet','SogouFlash','systembeautify','PicFace','IChat','HandInput','AppBox')
+$files    = @('SogouComMgr.exe')
+$updaters = @('PinyinUp.exe','Install64.exe')
+
+$sizeBefore = Get-DirSizeMB $Comp
+function Say-Item($i, $total, $label) { Say ("  [{0}/{1}] {2}" -f $i, $total, $label) 'White' }
+
 # ---------- 1. backup ----------
 L '--- BACKUP ---'
-$dirs = @('game_center','biz_pdf','biz_center','isgpet','SogouFlash','systembeautify','PicFace','IChat','HandInput','AppBox')
-foreach ($d in $dirs) {
+Say '  >> 步骤 1/3：备份（请勿关闭窗口）' 'Yellow'
+$backupOk = 0; $backupFail = 0
+$bakDirs  = @($dirs  | Where-Object { Test-Path (Join-Path $Comp $_) })
+$bakFiles = @($files | Where-Object { Test-Path (Join-Path $Comp $_) })
+$bakTotal = $bakDirs.Count + $bakFiles.Count
+$bi = 0
+if ($bakTotal -eq 0) { Say '  （没有需要备份的项，可能已经清理过）' 'DarkGray' }
+foreach ($d in $bakDirs) {
     $src = Join-Path $Comp $d
-    if (Test-Path $src) {
-        try { Copy-Item $src (Join-Path $Backup $d) -Recurse -Force -ErrorAction Stop; L "  backed up dir: $d" }
-        catch { L "  BACKUP FAILED dir: $d -> $($_.Exception.Message)" }
-    }
+    $bi++
+    Say-Item $bi $bakTotal "备份 $d"
+    try { Copy-Item $src (Join-Path $Backup $d) -Recurse -Force -ErrorAction Stop; $backupOk++; L "  backed up dir: $d" }
+    catch { $backupFail++; L "  BACKUP FAILED dir: $d -> $($_.Exception.Message)"; Say '         备份失败，该项将被跳过（不会删除）' 'Red' }
 }
-$files = @('SogouComMgr.exe')
-foreach ($f in $files) {
+foreach ($f in $bakFiles) {
     $src = Join-Path $Comp $f
-    if (Test-Path $src) {
-        try { Copy-Item $src (Join-Path $Backup $f) -Force -ErrorAction Stop; L "  backed up file: $f" }
-        catch { L "  BACKUP FAILED file: $f -> $($_.Exception.Message)" }
-    }
+    $bi++
+    Say-Item $bi $bakTotal "备份 $f"
+    try { Copy-Item $src (Join-Path $Backup $f) -Force -ErrorAction Stop; $backupOk++; L "  backed up file: $f" }
+    catch { $backupFail++; L "  BACKUP FAILED file: $f -> $($_.Exception.Message)" }
 }
-$updaters = @('PinyinUp.exe','Install64.exe')
 $updBackup = Join-Path $Backup 'updaters'
 New-Item -ItemType Directory -Path $updBackup -Force | Out-Null
 if (-not $AllowUpdate) {
@@ -99,31 +146,43 @@ if (-not $AllowUpdate) {
     }
 }
 
-# ---------- 2. delete ----------
+# ---------- 2. delete (only items whose backup succeeded) ----------
 L '--- DELETE ---'
-foreach ($d in $dirs) {
-    $src = Join-Path $Comp $d
-    if (-not (Test-Path $src)) { L "  skip (absent): $d"; continue }
-    try { Remove-Item $src -Recurse -Force -ErrorAction Stop; L "  deleted dir: $d" }
+Say ''
+Say '  >> 步骤 2/3：删除捆绑组件' 'Yellow'
+$delOk = 0; $delFail = 0; $delSkip = 0
+$delTargets = @()
+foreach ($d in $dirs)  { if (Test-Path (Join-Path $Comp $d)) { $delTargets += [pscustomobject]@{ Name = $d; IsDir = $true } } }
+foreach ($f in $files) { if (Test-Path (Join-Path $Comp $f)) { $delTargets += [pscustomobject]@{ Name = $f; IsDir = $false } } }
+$delTotal = $delTargets.Count
+$di = 0
+if ($delTotal -eq 0) { Say '  （捆绑组件已不存在，无需删除）' 'DarkGray' }
+foreach ($t in $delTargets) {
+    $di++
+    $src = Join-Path $Comp $t.Name
+    if (-not (Test-Path (Join-Path $Backup $t.Name))) {
+        $delSkip++
+        L "  skip (no backup): $($t.Name)"
+        Say "         跳过 $($t.Name)（无备份，安全起见不删）" 'Yellow'
+        continue
+    }
+    Say-Item $di $delTotal "删除 $($t.Name)"
+    try { Remove-Item $src -Recurse -Force -ErrorAction Stop; $delOk++; L "  deleted: $($t.Name)" }
     catch {
-        L "  first try failed: $d -> retry after killing procs"
+        L "  first try failed: $($t.Name) -> retry after killing procs"
         Kill-SogouProcs
         Start-Sleep -Seconds 2
-        try { Remove-Item $src -Recurse -Force -ErrorAction Stop; L "  deleted dir (retry): $d" }
-        catch { L "  DELETE FAILED: $d -> $($_.Exception.Message)" }
-    }
-}
-foreach ($f in $files) {
-    $src = Join-Path $Comp $f
-    if (Test-Path $src) {
-        try { Remove-Item $src -Force -ErrorAction Stop; L "  deleted file: $f" }
-        catch { L "  DELETE FAILED file: $f -> $($_.Exception.Message)" }
+        try { Remove-Item $src -Recurse -Force -ErrorAction Stop; $delOk++; L "  deleted (retry): $($t.Name)" }
+        catch { $delFail++; L "  DELETE FAILED: $($t.Name) -> $($_.Exception.Message)"; Say '         删除失败（文件被占用），重启后再跑一次即可' 'Red' }
     }
 }
 
 # ---------- 3. deny execute on updaters/installer ----------
+$execBlockOk = $null
+Say ''
 if ($AllowUpdate) {
     L '--- DENY EXECUTE: skipped (AllowUpdate mode, auto-update stays functional) ---'
+    Say '  >> 步骤 3/3：保留升级通道（已跳过）' 'DarkGray'
     foreach ($u in $updaters) {
         $f = Join-Path $Ver $u
         if (-not (Test-Path $f)) { continue }
@@ -138,18 +197,25 @@ if ($AllowUpdate) {
     }
 } else {
     L '--- DENY EXECUTE (updaters) ---'
-    foreach ($u in $updaters) {
+    Say '  >> 步骤 3/3：阻断升级/安装程序' 'Yellow'
+    $execBlockOk = $true
+    $upList = @($updaters | Where-Object { Test-Path (Join-Path $Ver $_) })
+    $ui = 0
+    foreach ($u in $upList) {
         $f = Join-Path $Ver $u
-        if (-not (Test-Path $f)) { L "  skip (absent): $u"; continue }
+        $ui++
+        Say-Item $ui $upList.Count "阻断 $u"
         try { Set-DenyAcl $f 'ExecuteFile' $false; L "  deny-execute set: $u" }
-        catch { L "  DENY EXEC FAILED: $u -> $($_.Exception.Message)" }
+        catch { L "  DENY EXEC FAILED: $u -> $($_.Exception.Message)"; $execBlockOk = $false; Say '         阻断失败' 'Red' }
     }
 }
 
 # ---------- 4. protect Components (deny write) ----------
 L '--- PROTECT Components (deny write) ---'
-try { Set-DenyAcl $Comp 'Write, Delete, DeleteSubdirectoriesAndFiles' $true; L '  deny-write applied (inherited) - survives version upgrades' }
-catch { L "  PROTECT FAILED -> $($_.Exception.Message)" }
+Say '      · 锁定 Components 目录（拒绝写入）' 'White'
+$protectOk = $false
+try { Set-DenyAcl $Comp 'Write, Delete, DeleteSubdirectoriesAndFiles' $true; $protectOk = $true; L '  deny-write applied (inherited) - survives version upgrades' }
+catch { L "  PROTECT FAILED -> $($_.Exception.Message)"; Say '         锁定失败（可能被杀毒软件拦截）' 'Red' }
 
 # ---------- 5. restart cloud input if killed ----------
 $cloud = Join-Path $Ver 'SogouCloud.exe'
@@ -161,31 +227,88 @@ if ((Test-Path $cloud) -and (-not $running)) {
 
 # ---------- 6. verify ----------
 L '--- VERIFY ---'
+Say '      · 校验结果' 'White'
+$writeBlocked = $false
 $probe = Join-Path $Comp '__probe.tmp'
 try { [IO.File]::WriteAllText($probe,'x'); Remove-Item $probe -Force -ErrorAction SilentlyContinue; L '  WRITE TEST: still writable (BAD)' }
-catch { L '  WRITE TEST: blocked (GOOD)' }
+catch { $writeBlocked = $true; L '  WRITE TEST: blocked (GOOD)' }
 
+$execBlocked = $null
 if (-not $AllowUpdate) {
     $testExe = Join-Path $Ver 'PinyinUp.exe'
     if (Test-Path $testExe) {
-        try { $p = Start-Process -FilePath $testExe -PassThru -ErrorAction Stop; Start-Sleep -Milliseconds 400; $p | Stop-Process -Force -ErrorAction SilentlyContinue; L '  EXEC TEST: ran (BAD)' }
-        catch { L "  EXEC TEST: blocked (GOOD) -> $($_.Exception.Message.Split([char]10)[0])" }
+        try { $p = Start-Process -FilePath $testExe -PassThru -ErrorAction Stop; Start-Sleep -Milliseconds 400; $p | Stop-Process -Force -ErrorAction SilentlyContinue; $execBlocked = $false; L '  EXEC TEST: ran (BAD)' }
+        catch { $execBlocked = $true; L "  EXEC TEST: blocked (GOOD) -> $($_.Exception.Message.Split([char]10)[0])" }
     }
 }
 
+$coreOk = $true
+$coreMissing = @()
+foreach ($c in @('SogouTSF.dll','ImeFunc.dll','SGTool.exe')) {
+    $f = Join-Path $Ver $c
+    if (-not (Test-Path $f)) { $coreOk = $false; $coreMissing += $c }
+    L ("  core {0,-14} {1}" -f $c, $(if (Test-Path $f) { 'OK' } else { 'MISSING' }))
+}
+
+$sizeAfter = Get-DirSizeMB $Comp
+$freed = [math]::Round($sizeBefore - $sizeAfter, 1)
+
 L '--- REMAINING in Components ---'
 Get-ChildItem $Comp -ErrorAction SilentlyContinue | ForEach-Object {
-    $sz = if ($_.PSIsContainer) { [math]::Round(((Get-ChildItem $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)/1MB,1) } else { [math]::Round($_.Length/1MB,1) }
+    $sz = if ($_.PSIsContainer) { Get-DirSizeMB $_.FullName } else { [math]::Round($_.Length/1MB,1) }
     L ("  {0,-22} {1,8} MB" -f $_.Name, $sz)
 }
-$tot = (Get-ChildItem $Comp -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-L ("  Components total: {0} MB" -f [math]::Round($tot/1MB,1))
-
-L '--- CORE FILES INTACT ---'
-foreach ($c in @('SogouTSF.dll','ImeFunc.dll','SogouCloud.exe','SGTool.exe')) {
-    $f = Join-Path $Ver $c
-    L ("  {0,-18} {1}" -f $c, $(if (Test-Path $f) { 'OK' } else { 'MISSING' }))
-}
+L ("  Components total: {0} MB (was {1} MB)" -f $sizeAfter, $sizeBefore)
 L '--- RUNNING SOGOU PROCS ---'
 foreach ($x in (Get-SogouProcs)) { L "  $($x.Name)" }
-L "DONE $(Get-Date -Format s)"
+
+# ---------- 7. summary ----------
+$allOk = ($delFail -eq 0) -and ($backupFail -eq 0) -and $protectOk -and $writeBlocked -and $coreOk -and ($AllowUpdate -or ($execBlockOk -eq $true))
+if ($allOk) { $verdict = '全部完成，无异常'; $vc = 'Green' } else { $verdict = '部分项未完成，请看上面的红字'; $vc = 'Yellow' }
+
+$installState = if ($protectOk -and $writeBlocked) { '已锁定（捆绑组件装不进来）' } elseif ($protectOk) { '已设置，但校验未通过' } else { '锁定失败' }
+$updateState  = if ($AllowUpdate) { '已保留（可正常自动升级）' } elseif ($execBlockOk -eq $true -and $execBlocked) { '已阻断（不再自动更新）' } elseif ($execBlockOk -eq $true) { '已阻断（未实测）' } else { '阻断失败' }
+$coreState    = if ($coreOk) { '完好，打字不受影响' } else { '缺失：' + ($coreMissing -join ', ') }
+$hint         = if ($AllowUpdate) { '搜狗整包升级后请重跑一次本脚本' } else { '想恢复自动更新：运行 3-restore.bat' }
+
+$lines = @(
+    '',
+    '==========================================================',
+    '  处理结果',
+    '==========================================================',
+    ("  删除捆绑组件   : {0} 项成功 / {1} 项失败 / {2} 项跳过" -f $delOk, $delFail, $delSkip),
+    ("  释放空间       : {0} MB" -f $freed),
+    ("  备份位置       : {0}" -f $(if ($backupOk -gt 0) { 'backup\ 文件夹（与本脚本同目录）' } else { '本次无可备份项' })),
+    ("  安装通道       : {0}" -f $installState),
+    ("  升级通道       : {0}" -f $updateState),
+    ("  输入法核心文件 : {0}" -f $coreState),
+    ("  提示           : {0}" -f $hint),
+    '==========================================================',
+    ("  详细日志       : log.txt（与本脚本同目录）")
+)
+
+foreach ($ln in $lines) {
+    if ($ln -match '^=+$' -or $ln -match '处理结果') { Say $ln 'Cyan' }
+    elseif ($ln -match '失败|缺失') { Say $ln 'Red' }
+    elseif ($ln -match '已锁定|完好|已保留|已阻断') { Say $ln 'Green' }
+    else { Say $ln 'Gray' }
+}
+Say ''
+Say ("  结果：{0}" -f $verdict) $vc
+Say ''
+
+foreach ($ln in $lines) { L $ln }
+L ("  结果：{0}" -f $verdict)
+
+# plain-text result for the outer .bat (UTF-8 without BOM so cmd "type" shows it correctly)
+try {
+    [IO.File]::WriteAllText($Result, (($lines + @('', "  结果：$verdict")) -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+} catch { }
+
+L "DONE $(Get-Date -Format s) EXIT=$(if ($allOk) { 0 } else { 2 })"
+
+if (-not $NoPause) {
+    Say '  按回车键关闭此窗口...' 'DarkGray'
+    [void](Read-Host)
+}
+if ($allOk) { exit 0 } else { exit 2 }
