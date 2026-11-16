@@ -1,4 +1,4 @@
-﻿# Restore script: undo everything clean-sogou.ps1 did.
+# Restore script: undo everything clean-sogou.ps1 did.
 param(
     [string]$Root = 'C:\Program Files (x86)\SogouInput',
     [switch]$SkipAdminCheck,

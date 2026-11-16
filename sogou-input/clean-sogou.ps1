@@ -1,4 +1,4 @@
-﻿# Windows IME optional add-on cleaner (reversible, idempotent, re-runnable after upgrade)
+# Windows IME optional add-on cleaner (reversible, idempotent, re-runnable after upgrade)
 #   Default        : remove bundles + protect Components + block updater/installer execution
 #   -AllowUpdate   : remove bundles + protect Components only (auto-update keeps working)
 param(
