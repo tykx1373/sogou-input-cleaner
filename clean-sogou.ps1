@@ -299,13 +299,29 @@ foreach ($t in $delTargets) {
 }
 
 # ---------- 2b. queue locked leftovers for deletion at next boot ----------
-# These DLLs are loaded into every GUI process by the IME itself, so they can never
-# be deleted while Windows is running. SMSS removes them before anything is loaded.
+# These DLLs are memory-mapped into every GUI process by the IME itself, so they can
+# never be deleted while Windows is running. SMSS applies this queue before anything is
+# loaded, so queue both the locked files AND the emptied folders: after one reboot the
+# whole thing is gone, without the user having to run the script a second time.
 $rebootQueued = 0
-if (($leftoverFiles.Count -gt 0) -and (-not $NoRebootQueue)) {
+$dirLeftovers = @()
+foreach ($t in $delTargets) {
+    $src = Join-Path $Comp $t.Name
+    if (-not (Test-Path $src)) { continue }
+    if ($t.IsDir) {
+        # deepest first, so a parent is never queued before its child
+        foreach ($sd in @(Get-ChildItem $src -Recurse -Directory -Force -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)) { $dirLeftovers += $sd.FullName }
+    }
+    $dirLeftovers += $src
+}
+# files first (a folder can only be removed once it is empty), then folders
+$queueTargets = @($leftoverFiles) + @($dirLeftovers)
+
+if (($queueTargets.Count -gt 0) -and (-not $NoRebootQueue)) {
     L '--- QUEUE FOR DELETION AT NEXT BOOT ---'
     Say ''
-    Say "  >> 把 $($leftoverFiles.Count) 个被占用的文件排入「重启后自动删除」队列" 'Yellow'
+    Say "  >> 剩下的 $($leftoverFiles.Count) 个文件和 $($dirLeftovers.Count) 个文件夹无法立即删除" 'Yellow'
+    Say '     正在排入「重启后自动删除」队列，重启一次即可全部消失...' 'Yellow'
     try {
         $smKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
         $existing = @((Get-ItemProperty -Path $smKey -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations)
@@ -318,7 +334,7 @@ if (($leftoverFiles.Count -gt 0) -and (-not $NoRebootQueue)) {
         }
         if (($list.Count % 2) -ne 0) { $list.Add(''); L '  WARN: existing pending-rename list had odd length, padded one empty entry' }
         $added = 0; $already = 0
-        foreach ($f in $leftoverFiles) {
+        foreach ($f in $queueTargets) {
             $srcTag = '\??\' + $f
             if ($list.Contains($srcTag)) { $already++ }
             else { $list.Add($srcTag); $list.Add(''); $added++ }
@@ -327,11 +343,11 @@ if (($leftoverFiles.Count -gt 0) -and (-not $NoRebootQueue)) {
             Set-ItemProperty -Path $smKey -Name PendingFileRenameOperations -Value ([string[]]$list.ToArray()) -Type MultiString
         }
         $rebootQueued = $added + $already
-        L "  queued: $added new, $already already pending (total $($leftoverFiles.Count))"
+        L "  queued: $added new, $already already pending (files=$($leftoverFiles.Count) dirs=$($dirLeftovers.Count))"
         if ($added -gt 0) {
-            Say "     已新排入 $added 个文件：重启时系统会在加载任何程序之前删掉它们" 'Green'
+            Say "     已新排入 $added 项（文件+文件夹）：重启时系统会在加载任何程序之前处理" 'Green'
         } else {
-            Say "     $already 个文件本就在重启队列中，重启后即会被删除" 'Green'
+            Say "     $already 项本就在重启队列中，重启后即会被删除" 'Green'
         }
     } catch {
         $rebootQueued = 0
@@ -427,7 +443,7 @@ foreach ($x in (Get-SogouProcs)) { L "  $($x.Name)" }
 # ---------- 7. summary ----------
 $allOk = ($delFail -eq 0) -and ($backupFail -eq 0) -and $protectOk -and $writeBlocked -and $coreOk -and ($AllowUpdate -or ($execBlockOk -eq $true))
 if ($allOk -and $delPartial -eq 0) { $verdict = '全部完成，无异常'; $vc = 'Green' }
-elseif ($allOk -and $rebootQueued -gt 0) { $verdict = "已完成（$rebootQueued 个被占用的文件已排入队列，重启后自动删除）"; $vc = 'Green' }
+elseif ($allOk -and $rebootQueued -gt 0) { $verdict = "已完成（$rebootQueued 项已排入重启队列，重启后自动清理干净）"; $vc = 'Green' }
 elseif ($allOk) { $verdict = "已完成（$delPartial 项有占用残留，重启后重跑一次即可清干净）"; $vc = 'Yellow' }
 else { $verdict = '部分项未完成，请看上面的红字'; $vc = 'Yellow' }
 
@@ -437,12 +453,12 @@ if ($delSkip -gt 0) { $delLine += " / $delSkip 项跳过" }
 $installState = if ($protectOk -and $writeBlocked) { '已锁定（捆绑组件装不进来）' } elseif ($protectOk) { '已设置，但校验未通过' } else { '锁定失败' }
 $updateState  = if ($AllowUpdate) { '已保留（可正常自动升级）' } elseif ($execBlockOk -eq $true -and $execBlocked) { '已阻断（不再自动更新）' } elseif ($execBlockOk -eq $true) { '已阻断（未实测）' } else { '阻断失败' }
 $coreState    = if ($coreOk) { '完好，打字不受影响' } else { '缺失：' + ($coreMissing -join ', ') }
-$hint         = if ($rebootQueued -gt 0) { '不用再手动跑：重启电脑后系统会自动删掉剩余文件' }
+$hint         = if ($rebootQueued -gt 0) { '不用再跑一次：重启电脑后，剩余文件与空文件夹会自动消失' }
                 elseif ($delPartial -gt 0) { '有项因文件被占用只清了一部分，重启电脑后重跑一次即可清干净' }
                 elseif ($AllowUpdate) { '搜狗整包升级后请重跑一次本脚本' }
                 else { '想恢复自动更新：运行 3-restore.bat' }
 
-$rebootLine = if ($rebootQueued -gt 0) { "  重启后自动清理 : {0} 个文件已排入队列" -f $rebootQueued } else { $null }
+$rebootLine = if ($rebootQueued -gt 0) { "  重启后自动清理 : {0} 项（文件+文件夹）已排入队列" -f $rebootQueued } else { $null }
 
 $lines = @(
     '',
