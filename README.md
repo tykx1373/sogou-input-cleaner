@@ -1,6 +1,6 @@
 # 自用小工具集
 
-两个 Windows 小工具，双击即用，改动可回滚。不联网、不装常驻程序。
+两个 Windows 小工具，双击即用，改动可回滚。
 
 ---
 
@@ -18,36 +18,33 @@
 
 ---
 
-## windows-search — 关闭 Windows 搜索的联网与推荐内容
+## windows-search — 关闭 Windows 搜索的网页/云端结果
 
 | 文件 | 用途 |
 |---|---|
-| `1-disable-web-admin.bat` | 关网页结果、Cortana、云搜索、搜索要点、应用建议 |
-| `2-restore-web-admin.bat` | 反向还原 |
-| `3-disable-store-admin.bat` | 禁用/恢复 Microsoft Store（用来去掉搜索结果里的「商店」推荐栏） |
+| `1-disable-web-admin.bat` | 关闭网页结果、云内容搜索、搜索框建议 |
+| `2-restore-web-admin.bat` | 删除这些策略，回默认 |
 
-修改位置：
+改动只有 5 个值：
 
-- `HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search` — 网页结果、Cortana、云搜索
-- `HKLM\SOFTWARE\Policies\Microsoft\Windows\Explorer` — 搜索框建议
-- `HKCU\...\ContentDeliveryManager` — 各类推荐开关
-- `HKLM\SOFTWARE\Policies\Microsoft\WindowsStore` — `RemoveWindowsStore`（只有第 3 个脚本会写）
+- `HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search`
+  - `ConnectedSearchUseWeb=0`（不返回网页结果）
+  - `DisableWebSearch=1`
+  - `AllowCloudSearch=0`
+- `HKLM\SOFTWARE\Policies\Microsoft\Windows\Explorer` → `DisableSearchBoxSuggestions=1`
+- `HKCU\SOFTWARE\Policies\Microsoft\Windows\Explorer` → `DisableSearchBoxSuggestions=1`
 
 策略类改动**注销或重启后生效**。本地文件、应用、设置搜索不受影响。
 
-两条实测结论，省得再踩：
-
-1. 只改 `HKCU` 压不住网页结果，必须 `HKLM` 策略。
-2. 「商店」推荐栏来自 Store 客户端本身，关掉应用建议开关也去不掉，只能禁用 Store。
+实测：只改 `HKCU` 压不住网页结果，必须 `HKLM` 策略。
 
 ---
 
 ## 注意
 
-- 都需要管理员权限，脚本会自动提权，UAC 点「是」
+- 都需要管理员权限，脚本会自动提权
 - 杀毒/火绒可能拦截注册表写入，弹窗选「允许」
-- 脚本未签名，SmartScreen 可能提示
-- 全部可逆：每个「关闭」都有对应的「还原」
+- 全部可逆
 
 ## License
 
