@@ -1,4 +1,4 @@
-﻿# Sogou Input bundled-software remover (reversible, idempotent, re-runnable after upgrade)
+﻿# Windows IME optional add-on cleaner (reversible, idempotent, re-runnable after upgrade)
 #   Default        : remove bundles + protect Components + block updater/installer execution
 #   -AllowUpdate   : remove bundles + protect Components only (auto-update keeps working)
 param(
@@ -26,7 +26,7 @@ L "ADMIN=$isAdmin"
 
 Say ''
 Say '==========================================================' 'Cyan'
-Say '  搜狗输入法 · 捆绑组件清理' 'Cyan'
+Say '  Windows 输入法 · 可选组件清理' 'Cyan'
 Say '==========================================================' 'Cyan'
 Say ''
 
@@ -161,7 +161,7 @@ function Get-OwnersFor($Map, $Files) {
     return @($set)
 }
 
-# Components protection: block creating new files (that is what stops bundled components
+# Components protection: block creating new files (that is what stops optional components
 # from being installed) without blocking deletion of files inside it. If we denied Delete
 # with inheritance, our own re-runs *and* the boot-time cleanup queue would be blocked too,
 # because a deny ACE for Everyone also applies to SYSTEM.
@@ -233,7 +233,7 @@ if (-not $AllowUpdate) {
 # ---------- 2. delete (only items whose backup succeeded) ----------
 L '--- DELETE ---'
 Say ''
-Say '  >> 步骤 2/3：删除捆绑组件' 'Yellow'
+Say '  >> 步骤 2/3：删除可选组件' 'Yellow'
 $delOk = 0; $delFail = 0; $delSkip = 0; $delPartial = 0
 $leftoverFiles = @()
 $ownerMap = $null
@@ -243,7 +243,7 @@ foreach ($f in $files) { if (Test-Path (Join-Path $Comp $f)) { $delTargets += [p
 
 $delTotal = $delTargets.Count
 $di = 0
-if ($delTotal -eq 0) { Say '  （捆绑组件已不存在，无需删除）' 'DarkGray' }
+if ($delTotal -eq 0) { Say '  （可选组件已不存在，无需删除）' 'DarkGray' }
 if ($delTotal -gt 0) { Kill-SogouProcs; Start-Sleep -Milliseconds 800 }
 
 foreach ($t in $delTargets) {
@@ -447,10 +447,10 @@ elseif ($allOk -and $rebootQueued -gt 0) { $verdict = "已完成（$rebootQueued
 elseif ($allOk) { $verdict = "已完成（$delPartial 项有占用残留，重启后重跑一次即可清干净）"; $vc = 'Yellow' }
 else { $verdict = '部分项未完成，请看上面的红字'; $vc = 'Yellow' }
 
-$delLine = "  删除捆绑组件   : {0} 项已删除 / {1} 项有残留 / {2} 项失败" -f $delOk, $delPartial, $delFail
+$delLine = "  删除可选组件   : {0} 项已删除 / {1} 项有残留 / {2} 项失败" -f $delOk, $delPartial, $delFail
 if ($delSkip -gt 0) { $delLine += " / $delSkip 项跳过" }
 
-$installState = if ($protectOk -and $writeBlocked) { '已锁定（捆绑组件装不进来）' } elseif ($protectOk) { '已设置，但校验未通过' } else { '锁定失败' }
+$installState = if ($protectOk -and $writeBlocked) { '已锁定（可选组件无法重新写入）' } elseif ($protectOk) { '已设置，但校验未通过' } else { '锁定失败' }
 $updateState  = if ($AllowUpdate) { '已保留（可正常自动升级）' } elseif ($execBlockOk -eq $true -and $execBlocked) { '已阻断（不再自动更新）' } elseif ($execBlockOk -eq $true) { '已阻断（未实测）' } else { '阻断失败' }
 $coreState    = if ($coreOk) { '完好，打字不受影响' } else { '缺失：' + ($coreMissing -join ', ') }
 $hint         = if ($rebootQueued -gt 0) { '不用再跑一次：重启电脑后，剩余文件与空文件夹会自动消失' }
