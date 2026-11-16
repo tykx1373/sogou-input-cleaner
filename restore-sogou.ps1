@@ -64,6 +64,29 @@ if ($Ver) {
     }
 }
 
+# ---------- 1b. drop our own pending "delete at boot" entries ----------
+# Without this, restoring right before a reboot would be undone by the queue.
+$smKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+try {
+    $pending = @((Get-ItemProperty -Path $smKey -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations)
+    if ($pending.Count -ge 2 -and $null -ne $pending[0]) {
+        $kept = New-Object System.Collections.Generic.List[string]
+        $dropped = 0
+        for ($i = 0; $i -lt $pending.Count; $i += 2) {
+            $srcTag = [string]$pending[$i]
+            # match on the install path itself: the entry may carry a system prefix such as "*1\??\"
+            if ($srcTag -and ($srcTag.IndexOf($Root, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { $dropped++; continue }
+            $kept.Add($srcTag)
+            if (($i + 1) -lt $pending.Count) { $kept.Add([string]$pending[$i + 1]) }
+        }
+        if ($dropped -gt 0) {
+            Set-ItemProperty -Path $smKey -Name PendingFileRenameOperations -Value ([string[]]$kept.ToArray()) -Type MultiString
+        }
+        L "  pending reboot deletions removed: $dropped"
+        if ($dropped -gt 0) { Say "     已撤销 $dropped 项排队中的重启删除，避免还原后又被删掉" 'Green' }
+    }
+} catch { L "  queue cleanup failed -> $($_.Exception.Message)" }
+
 # ---------- 2. restore files ----------
 Say ''
 Say '  >> 步骤 2/3：拷回被删除的组件' 'Yellow'
