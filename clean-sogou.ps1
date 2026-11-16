@@ -317,17 +317,22 @@ if (($leftoverFiles.Count -gt 0) -and (-not $NoRebootQueue)) {
             foreach ($e in $existing) { $list.Add([string]$e) }
         }
         if (($list.Count % 2) -ne 0) { $list.Add(''); L '  WARN: existing pending-rename list had odd length, padded one empty entry' }
-        $added = 0
+        $added = 0; $already = 0
         foreach ($f in $leftoverFiles) {
             $srcTag = '\??\' + $f
-            if (-not $list.Contains($srcTag)) { $list.Add($srcTag); $list.Add(''); $added++ }
+            if ($list.Contains($srcTag)) { $already++ }
+            else { $list.Add($srcTag); $list.Add(''); $added++ }
         }
         if ($added -gt 0) {
             Set-ItemProperty -Path $smKey -Name PendingFileRenameOperations -Value ([string[]]$list.ToArray()) -Type MultiString
         }
-        $rebootQueued = $added
-        L "  queued $added file(s) for deletion at next boot"
-        Say "     已排入 $added 个文件：重启时系统会在加载任何程序之前删掉它们" 'Green'
+        $rebootQueued = $added + $already
+        L "  queued: $added new, $already already pending (total $($leftoverFiles.Count))"
+        if ($added -gt 0) {
+            Say "     已新排入 $added 个文件：重启时系统会在加载任何程序之前删掉它们" 'Green'
+        } else {
+            Say "     $already 个文件本就在重启队列中，重启后即会被删除" 'Green'
+        }
     } catch {
         $rebootQueued = 0
         L "  QUEUE FAILED -> $($_.Exception.Message)"
