@@ -283,10 +283,11 @@ public sealed class Engine
       if (left == 0) { delOk++; continue; }
       delPartial++;
       leftovers.AddRange(Directory.EnumerateFiles(t.Path, "*", SearchOption.AllDirectories));
-      leftovers.Add(t.Path);
+      // SMSS 按队列顺序处理，非空目录删不掉，故子目录（深→浅）必须排在父目录之前
       foreach (var sd in Directory.EnumerateDirectories(t.Path, "*", SearchOption.AllDirectories)
                .OrderByDescending(d => d.Length))
         leftovers.Add(sd);
+      leftovers.Add(t.Path);
       log($"  仍被占用：剩 {left} 个文件");
     }
 
