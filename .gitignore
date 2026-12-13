@@ -3,6 +3,10 @@ log.txt
 restore-log.txt
 result.txt
 
+# build output
+bin/
+obj/
+
 # never commit Sogou binaries or run artifacts
 *.exe
 *.dll
