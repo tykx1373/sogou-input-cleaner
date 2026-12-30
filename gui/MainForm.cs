@@ -121,7 +121,7 @@ public sealed class MainForm : Form
     btnRefresh.Location = new Point(12, 484);
     btnRefresh.Size = new Size(96, 36);
     btnRefresh.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
-    btnRefresh.Click += (_, _) => RefreshStatus();
+    btnRefresh.Click += (_, _) => RefreshStatus(true);
 
     lblRunState.Text = "就绪";
     lblRunState.AutoSize = true;
@@ -205,7 +205,7 @@ public sealed class MainForm : Form
     LayoutUi();
   }
 
-  private void RefreshStatus()
+  private void RefreshStatus(bool announce = false)
   {
     if (running) return;
     var env = engine.Scan();
@@ -218,6 +218,7 @@ public sealed class MainForm : Form
       cardSize.Value = cardTargets.Value = cardState.Value = "—";
       cardSize.ValueColor = cardTargets.ValueColor = cardState.ValueColor = TextSecondary;
       tip.SetToolTip(cardVersion, $"未找到目录：\r\n{Path.Combine(engine.Root, "Components")}");
+      if (announce) AnnounceRefresh(env);
       return;
     }
     cardVersion.Value = Path.GetFileName(env.VersionDir) ?? "未识别";
@@ -232,6 +233,29 @@ public sealed class MainForm : Form
     cardState.Value = $"{stateText} / {(env.BackupExists ? "有备份" : "无备份")}";
     cardState.ValueColor = stateColor;
     tip.SetToolTip(cardState, stateTip);
+    if (announce) AnnounceRefresh(env);
+  }
+
+  // 用户手动点「重新检测」后给出明确反馈：日志写结果 + 底部状态显示“检测完成”
+  private void AnnounceRefresh(EnvInfo env)
+  {
+    lblRunState.Text = "检测完成";
+    lblRunState.ForeColor = OkGreen;
+    Log("", TextPrimary);
+    Log($">> 重新检测 {DateTime.Now:HH:mm:ss}", Accent);
+    if (!env.Installed)
+    {
+      Log("  未检测到搜狗输入法安装目录", WarnAmber);
+    }
+    else
+    {
+      var (stateText, _, _) = StateSummary(env);
+      var version = Path.GetFileName(env.VersionDir) ?? "未识别";
+      var targets = env.PresentTargets.Count == 0 ? "0 项（已清理）" : $"{env.PresentTargets.Count} 项";
+      Log($"  版本 {version}，Components {env.SizeMB} MB，待清理 {targets}", TextPrimary);
+      Log($"  更新通道 {stateText}，备份 {(env.BackupExists ? "有" : "无")}", TextPrimary);
+    }
+    Log("检测完成", OkGreen);
   }
 
   // 更新通道状态：旧版 ACL 锁定 / 已断更 / 可升级
