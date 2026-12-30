@@ -25,8 +25,9 @@ public sealed class MainForm : Form
   private readonly StatusCard cardVersion = new("版本目录");
   private readonly StatusCard cardSize = new("Components 大小");
   private readonly StatusCard cardTargets = new("待清理组件");
-  private readonly StatusCard cardState = new("目录 / 备份");
+  private readonly StatusCard cardState = new("更新 / 备份");
   private readonly RichTextBox txtLog = new();
+  private readonly Label lblLogTitle = new();
   private readonly CheckBox chkKeepUpdate = new();
   private readonly Label lblHelp = new();
   private readonly Button btnClean = MakeButton("开始清理", true);
@@ -39,6 +40,8 @@ public sealed class MainForm : Form
 
   public MainForm()
   {
+    // 布局全部手动按 DeviceDpi/96 缩放，避免高 DPI 下 WinForms 自动缩放与点数字体叠加导致控件装不下文字
+    AutoScaleMode = AutoScaleMode.None;
     Text = "搜狗输入法组件清理";
     Font = new Font(UiFont, 9F);
     BackColor = Color.White;
@@ -58,15 +61,12 @@ public sealed class MainForm : Form
     }
 
     // ---- 日志 ----
-    var lblLogTitle = new Label
-    {
-      Text = "处理日志",
-      Location = new Point(12, 92),
-      AutoSize = true,
-      Font = new Font(UiFont, 9F, FontStyle.Bold),
-      ForeColor = TextPrimary,
-      BackColor = Color.Transparent
-    };
+    lblLogTitle.Text = "处理日志";
+    lblLogTitle.Location = new Point(12, 92);
+    lblLogTitle.AutoSize = true;
+    lblLogTitle.Font = new Font(UiFont, 9F, FontStyle.Bold);
+    lblLogTitle.ForeColor = TextPrimary;
+    lblLogTitle.BackColor = Color.Transparent;
     txtLog.Location = new Point(12, 114);
     txtLog.Size = new Size(736, 314);
     txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
@@ -87,9 +87,10 @@ public sealed class MainForm : Form
     chkKeepUpdate.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
     chkKeepUpdate.ForeColor = TextPrimary;
     tip.SetToolTip(chkKeepUpdate,
-        "勾选：仅清理组件并锁定目录，搜狗仍可正常自动升级。\r\n" +
-        "不勾选：额外禁止 PinyinUp.exe / Install64.exe 运行（彻底断更）。\r\n" +
-        "两种模式都可随时用「还原」恢复。");
+        "勾选：清理可选组件并用 SogouComMgr -disableallcom 禁用它们，同时清理组件缓存；\r\n" +
+        "不锁目录、不删更新器，搜狗仍可正常自动升级（升级后组件会回来，重跑一次即可）。\r\n" +
+        "不勾选：备份后移除更新器（PinyinUp/SGDownload 等）与组件管理器，彻底断更。\r\n" +
+        "两种模式都会移除 IChat（AI汪仔）/工具箱模块、关闭旺仔开关并拦截组件下载，可用「还原」恢复。");
 
     lblHelp.Text = "?";
     lblHelp.Font = new Font(UiFont, 9F, FontStyle.Bold);
@@ -99,11 +100,10 @@ public sealed class MainForm : Form
     lblHelp.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
     lblHelp.Cursor = Cursors.Hand;
     tip.SetToolTip(lblHelp,
-        "「保留自动更新」决定步骤 3 的行为：\r\n" +
-        "保留 = 只删组件 + 锁定 Components 目录；\r\n" +
-        "断更 = 再对升级程序加拒绝执行权限。\r\n" +
-        "被输入法占用的 DLL 无法立即删除时，会自动排入\r\n" +
-        "「重启后删除」队列，重启一次即彻底干净。");
+        "「保留自动更新」决定步骤 2 的行为：\r\n" +
+        "保留 = 保留 SogouComMgr.exe 与更新器，调用官方组件管理器禁用可选组件并清缓存；\r\n" +
+        "断更 = 备份后删除上述更新器与组件管理器。\r\n" +
+        "被输入法占用的文件会自动排入「重启后删除」队列，重启一次即彻底干净。");
     Controls.Add(chkKeepUpdate);
     Controls.Add(lblHelp);
 
@@ -137,7 +137,7 @@ public sealed class MainForm : Form
     progress.Visible = false;
 
     Controls.AddRange([btnClean, btnRestore, btnRefresh, lblRunState, progress]);
-    Load += (_, _) => RefreshStatus();
+    Load += (_, _) => { ApplyDpiScale(); RefreshStatus(); };
   }
 
   // Win11 圆角窗口
@@ -150,16 +150,59 @@ public sealed class MainForm : Form
     try { int pref = 2; DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int)); } catch { }
   }
 
-  // 卡片随窗口宽度等分
+  private void ApplyDpiScale()
+  {
+    float s = DeviceDpi / 96f;
+    MinimumSize = new Size((int)Math.Round(640 * s), (int)Math.Round(460 * s));
+    var target = new Size((int)Math.Round(760 * s), (int)Math.Round(540 * s));
+    if (ClientSize != target) ClientSize = target;
+    LayoutUi();
+  }
+
+  protected override void OnDpiChanged(DpiChangedEventArgs e)
+  {
+    base.OnDpiChanged(e);
+    float oldS = Math.Max(1, e.DeviceDpiOld) / 96f;
+    float newS = Math.Max(1, e.DeviceDpiNew) / 96f;
+    MinimumSize = new Size((int)Math.Round(640 * newS), (int)Math.Round(460 * newS));
+    ClientSize = new Size(
+        (int)Math.Round(ClientSize.Width * newS / oldS),
+        (int)Math.Round(ClientSize.Height * newS / oldS));
+    LayoutUi();
+  }
+
+  // 所有像素坐标按 96 DPI 逻辑尺寸书写，再由 DeviceDpi 统一缩放
+  private void LayoutUi()
+  {
+    float s = DeviceDpi / 96f;
+    int S(float v) => (int)Math.Round(v * s);
+    int cw = ClientSize.Width, ch = ClientSize.Height;
+
+    int gap = S(10), margin = S(12), top = S(14), cardH = S(66);
+    int cardW = Math.Max(S(80), (cw - margin * 2 - gap * 3) / 4);
+    var cards = new[] { cardVersion, cardSize, cardTargets, cardState };
+    for (int i = 0; i < cards.Length; i++)
+      cards[i].SetBounds(margin + i * (cardW + gap), top, cardW, cardH);
+
+    lblLogTitle.Location = new Point(margin, S(92));
+    txtLog.SetBounds(margin, S(114), cw - margin * 2, Math.Max(S(120), ch - S(226)));
+
+    chkKeepUpdate.Location = new Point(margin, ch - S(98));
+    lblHelp.Location = new Point(chkKeepUpdate.Right + S(4), ch - S(96));
+
+    int btnH = S(36);
+    btnRefresh.SetBounds(margin, ch - S(56), S(96), btnH);
+    btnRestore.SetBounds(cw - S(240), ch - S(56), S(96), btnH);
+    btnClean.SetBounds(cw - S(132), ch - S(56), S(120), btnH);
+
+    lblRunState.Location = new Point(S(120), ch - S(46));
+    progress.SetBounds(S(120), ch - S(24), S(120), Math.Max(3, S(4)));
+  }
+
   protected override void OnClientSizeChanged(EventArgs e)
   {
     base.OnClientSizeChanged(e);
-    const int gap = 10, margin = 12, top = 14, h = 66;
-    int w = (ClientSize.Width - margin * 2 - gap * 3) / 4;
-    var cards = new[] { cardVersion, cardSize, cardTargets, cardState };
-    for (int i = 0; i < cards.Length; i++)
-      cards[i].SetBounds(margin + i * (w + gap), top, w, h);
-    txtLog.Width = ClientSize.Width - 24;
+    LayoutUi();
   }
 
   private void RefreshStatus()
@@ -185,11 +228,23 @@ public sealed class MainForm : Form
     cardTargets.ValueColor = env.PresentTargets.Count == 0 ? OkGreen : WarnAmber;
     tip.SetToolTip(cardTargets,
         env.PresentTargets.Count == 0 ? "可选组件均已不存在" : "存在待清理项：\r\n" + string.Join("\r\n", env.PresentTargets));
-    cardState.Value = $"{(env.Locked ? "未锁定" : "已锁定")} / {(env.BackupExists ? "有备份" : "无备份")}";
-    cardState.ValueColor = env.Locked ? TextPrimary : OkGreen;
-    tip.SetToolTip(cardState, env.Locked
-        ? "Components 目录当前可写，清理后会加拒绝写入保护"
-        : "Components 已被拒绝写入保护（上次清理生效）");
+    var (stateText, stateColor, stateTip) = StateSummary(env);
+    cardState.Value = $"{stateText} / {(env.BackupExists ? "有备份" : "无备份")}";
+    cardState.ValueColor = stateColor;
+    tip.SetToolTip(cardState, stateTip);
+  }
+
+  // 更新通道状态：旧版 ACL 锁定 / 已断更 / 可升级
+  private static (string Text, Color Color, string Tip) StateSummary(EnvInfo env)
+  {
+    if (env.LegacyLocked)
+      return ("旧版锁定", WarnAmber,
+          "检测到旧版工具留下的权限锁定，会阻止搜狗升级与官方卸载。\r\n运行一次「开始清理」会自动解除并修复更新通道。");
+    if (!env.UpdaterPresent || !env.ComMgrPresent)
+      return ("已断更", TextPrimary,
+          "未检测到升级器或组件管理器：\r\n可能是选择了彻底断更，或旧版清理删除了 SogouComMgr.exe。\r\n想恢复自动更新：点击「还原」或重新覆盖安装搜狗。");
+    return ("可升级", OkGreen,
+        "升级通道正常：\r\n保留 PinyinUp.exe 与 Components\\SogouComMgr.exe，\r\n且没有写入目录权限锁定。");
   }
 
   // 耗时操作放后台线程执行，UI 只负责显示日志
@@ -213,7 +268,7 @@ public sealed class MainForm : Form
   private static Color ColorFor(string msg)
   {
     if (msg.StartsWith(">>")) return Accent;
-    if (msg.Contains("失败") || msg.Contains("错误")) return ErrRed;
+    if (msg.Contains("失败") || msg.Contains("错误") || msg.Contains("异常") || msg.Contains("缺失")) return ErrRed;
     if (msg.Contains("已锁定") || msg.Contains("完好") || msg.Contains("已保留") ||
         msg.Contains("已阻断") || msg.Contains("已排入") || msg.Contains("已撤销") ||
         msg.Contains("已完成")) return OkGreen;
@@ -322,15 +377,19 @@ internal sealed class StatusCard : Panel
   protected override void OnResize(EventArgs e)
   {
     base.OnResize(e);
-    titleLabel.SetBounds(12, 8, Width - 24, 16);
-    valueLabel.SetBounds(12, 28, Width - 24, 28);
+    float s = DeviceDpi / 96f;
+    int pad = (int)Math.Round(12 * s);
+    titleLabel.SetBounds(pad, (int)Math.Round(8 * s), Width - pad * 2, (int)Math.Round(16 * s));
+    valueLabel.SetBounds(pad, (int)Math.Round(28 * s), Width - pad * 2, (int)Math.Round(28 * s));
   }
 
   protected override void OnPaint(PaintEventArgs e)
   {
     e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-    var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-    using var path = Round(r, 7);
+    float s = DeviceDpi / 96f;
+    float r = 7 * s;
+    var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+    using var path = Round(rect, r);
     using var back = new SolidBrush(CardBackLookup);
     using var pen = new Pen(CardBorderLookup);
     e.Graphics.FillPath(back, path);
